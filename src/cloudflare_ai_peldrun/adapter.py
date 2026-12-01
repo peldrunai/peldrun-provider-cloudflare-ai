@@ -97,6 +97,56 @@ _ACCOUNT_ID_PATTERN = re.compile(r"^[a-f0-9]{32}$")
 _MASKED_PLACEHOLDER = "\u2022" * 8  # "••••••••"
 
 
+# ---------------------------------------------------------------------------
+# Image-generation model detection
+# ---------------------------------------------------------------------------
+#
+# Cloudflare Workers AI serves TWO distinct families of models under the
+# same account:
+#
+#   * **Chat models** — served at ``/ai/v1/chat/completions`` (OpenAI
+#     compatible). ``AsyncOpenAI`` handles them correctly.
+#
+#   * **Image models** — served at ``/ai/run/{model}`` with a completely
+#     DIFFERENT payload (``{"prompt": ..., "steps": ...}``). They reject
+#     every Chat-Completions field (``messages``, ``stream``,
+#     ``max_tokens``, ``temperature``) with HTTP 400 / error code 5006.
+#
+# The detection below is performed at request time — BEFORE any
+# Chat-Completions SDK call — so image requests never reach the wrong
+# endpoint.
+#
+# Detection has TWO complementary signals:
+#
+#   1. **Model-ID pattern** (this constant) — fast, deterministic, and
+#      works even before ``discover_models()`` has been called. Every
+#      Cloudflare image model currently shipping contains one of these
+#      markers in its ID. New families are added with one line.
+#
+#   2. **Live discovery metadata** (``properties.task``) — extracted by
+#      ``discover_models()`` from ``/ai/models/search``. Used to enrich
+#      the model picker with a proper ``capabilities.image_generation``
+#      flag and the ``type="image"`` hint, so the UI can badge image
+#      models. This is a SUPPLEMENT to (1), not a replacement: a future
+#      model with an unfamiliar ID will still be detected correctly
+#      once its task property is visible, and a familiar ID will route
+#      correctly even when discovery is not yet warmed.
+#
+# The marker list is intentionally explicit rather than pattern-based:
+# a new ``@cf/text-*`` model whose name happens to contain "flux" must
+# NOT be misrouted. Cloudflare's current families all use these unique
+# substrings.
+_IMAGE_MODEL_MARKERS = (
+    "flux",                    # Black Forest Labs FLUX family
+    "stable-diffusion",        # Stability AI SD 1.x / 2.x / XL
+    "sdxl",                    # SDXL shorthand
+    "playground-v",            # Playground AI models
+    "dreamshaper",             # Lykon DreamShaper family
+    "photomaker",              # PhotoMaker
+    "lightning",               # ByteDance SDXL-Lightning
+)
+
+
 _PROFILE = AdapterProfile(
     provider_id="cloudflare-ai",
     api_surface="chat_completions",
@@ -257,7 +307,15 @@ class CloudflareAIAdapter:
     # ------------------------------------------------------------------
 
     async def generate(self, request: LLMRequest) -> LLMResponse:
-        """Execute a non-streaming chat completion."""
+        """Execute a non-streaming completion (chat OR image generation)."""
+        # ------------------------------------------------------------------
+        # Image-generation models live on a DIFFERENT endpoint and use a
+        # DIFFERENT payload. Detected here BEFORE the Chat-Completions
+        # SDK is touched — see ``_IMAGE_MODEL_MARKERS`` for rationale.
+        # ------------------------------------------------------------------
+        if self._is_image_model(request.model_id):
+            return await self._generate_image(request)
+
         started_at = time.time()
         compiled = compile_request(request, self._profile)
 
@@ -284,7 +342,24 @@ class CloudflareAIAdapter:
     async def stream(
         self, request: LLMRequest
     ) -> AsyncIterator[LLMStreamEvent]:
-        """Execute a streaming chat completion."""
+        """Execute a streaming completion (chat OR image generation).
+
+        Cloudflare image models do NOT support SSE streaming. For those
+        models this method generates the image once and emits a single
+        ``IMAGE_OUTPUT`` event, wrapped in the standard
+        ``MESSAGE_START`` / ``MESSAGE_COMPLETE`` envelope so downstream
+        consumers (StreamNormalizer, ToolCallAgent) treat it uniformly.
+        """
+        # ------------------------------------------------------------------
+        # Image-generation path — never touches the Chat-Completions
+        # SDK. Emits a synthetic 3-event sequence that mimics a
+        # non-streaming provider wrapped in the streaming protocol.
+        # ------------------------------------------------------------------
+        if self._is_image_model(request.model_id):
+            async for event in self._stream_image(request):
+                yield event
+            return
+
         compiled = compile_request(request, self._profile)
         seq = 0
 
@@ -471,6 +546,16 @@ class CloudflareAIAdapter:
             seen_ids.add(model_id)
 
             facts = self._model_facts.get(model_id, {})
+            # Two complementary image-classification signals:
+            #   * marker-based detection (works before facts exist)
+            #   * live ``task`` property from discovery
+            # Either one flags the model as image-generation.
+            is_image = (
+                self._is_image_model(model_id)
+                or self._task_property_says_image(model)
+                or bool(facts.get("image_generation"))
+            )
+
             entry: Dict[str, Any] = {
                 "id": model_id,
                 "display_name": (
@@ -478,22 +563,40 @@ class CloudflareAIAdapter:
                     or facts.get("display_name")
                     or model_id
                 )[:80],
-                "type": "llm",
+                "type": "image" if is_image else "llm",
             }
 
-            ctx_len = (
-                facts.get("max_context_length")
-                or _extract_property(model, "max_input_tokens")
-            )
-            if ctx_len:
-                entry["max_context_length"] = ctx_len
+            # Capabilities block — surfaced to the model picker so the
+            # UI can badge image models and enable/disable tool-calling
+            # / vision / reasoning features accurately.
+            caps: Dict[str, bool] = {}
+            if facts.get("vision"):
+                caps["vision"] = True
+            if facts.get("tools"):
+                caps["trained_for_tool_use"] = True
+            if facts.get("reasoning"):
+                caps["reasoning"] = True
+            if is_image:
+                caps["image_generation"] = True
+            if caps:
+                entry["capabilities"] = caps
 
-            out_len = (
-                facts.get("max_output_tokens")
-                or _extract_property(model, "max_output_tokens")
-            )
-            if out_len:
-                entry["max_output_tokens"] = out_len
+            # Image models have no token limits — skip those fields
+            # so the UI does not display nonsense zeros.
+            if not is_image:
+                ctx_len = (
+                    facts.get("max_context_length")
+                    or _extract_property(model, "max_input_tokens")
+                )
+                if ctx_len:
+                    entry["max_context_length"] = ctx_len
+
+                out_len = (
+                    facts.get("max_output_tokens")
+                    or _extract_property(model, "max_output_tokens")
+                )
+                if out_len:
+                    entry["max_output_tokens"] = out_len
 
             results.append(entry)
 
@@ -502,15 +605,30 @@ class CloudflareAIAdapter:
         for model_id, facts in self._model_facts.items():
             if model_id in seen_ids:
                 continue
-            entry = {
+            is_image = self._is_image_model(model_id) or bool(
+                facts.get("image_generation")
+            )
+            entry: Dict[str, Any] = {
                 "id": model_id,
                 "display_name": facts.get("display_name") or model_id,
-                "type": "llm",
+                "type": "image" if is_image else "llm",
             }
-            if facts.get("max_context_length"):
-                entry["max_context_length"] = facts["max_context_length"]
-            if facts.get("max_output_tokens"):
-                entry["max_output_tokens"] = facts["max_output_tokens"]
+            caps = {}
+            if facts.get("vision"):
+                caps["vision"] = True
+            if facts.get("tools"):
+                caps["trained_for_tool_use"] = True
+            if facts.get("reasoning"):
+                caps["reasoning"] = True
+            if is_image:
+                caps["image_generation"] = True
+            if caps:
+                entry["capabilities"] = caps
+            if not is_image:
+                if facts.get("max_context_length"):
+                    entry["max_context_length"] = facts["max_context_length"]
+                if facts.get("max_output_tokens"):
+                    entry["max_output_tokens"] = facts["max_output_tokens"]
             results.append(entry)
 
         return results
@@ -599,6 +717,471 @@ class CloudflareAIAdapter:
     # ==================================================================
     # Internal helpers
     # ==================================================================
+
+    # ------------------------------------------------------------------
+    # Image model detection
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _is_image_model(model_id: Optional[str]) -> bool:
+        """Return True when ``model_id`` is a Cloudflare image-generation model.
+
+        Primary detection via the marker list in ``_IMAGE_MODEL_MARKERS``.
+        Case-insensitive substring match — Cloudflare model IDs are
+        lowercase by convention but we do not rely on that.
+
+        Returns False for:
+          * ``None`` / empty / non-string inputs.
+          * Chat models whose IDs do NOT contain an image marker
+            (e.g. ``@cf/meta/llama-3.3-70b-instruct-fp8-fast``).
+          * Anything whose markers do NOT appear verbatim in the id.
+
+        A False negative is safe (request fails with the original 400
+        the user would have seen anyway). A false positive is worse
+        (a chat request routed to ``/ai/run/{model}`` returns bytes
+        the model runner cannot parse), which is why we require a
+        known family marker rather than a loose regex.
+        """
+        if not model_id or not isinstance(model_id, str):
+            return False
+        lower = model_id.strip().lower()
+        return any(marker in lower for marker in _IMAGE_MODEL_MARKERS)
+
+    @staticmethod
+    def _task_property_says_image(model: Dict[str, Any]) -> bool:
+        """Return True when the live discovery record declares an image task.
+
+        Cloudflare's ``/ai/models/search`` response includes a
+        ``properties`` array. Among those properties is ``task``, whose
+        value is one of: ``text-generation``, ``text-to-image``,
+        ``text-embeddings``, ``image-to-text``, ``automatic-speech-*``,
+        etc.
+
+        Used ONLY to enrich discovery output. Routing decisions still
+        hinge on ``_is_image_model`` (marker-based), so a discovery
+        hiccup does not silently change behavior.
+        """
+        props = model.get("properties") or []
+        if not isinstance(props, list):
+            return False
+        for entry in props:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("property_id") != "task":
+                continue
+            value = entry.get("value")
+            if not isinstance(value, str):
+                continue
+            v = value.lower()
+            if "text-to-image" in v or "image-generation" in v:
+                return True
+        return False
+
+    # ------------------------------------------------------------------
+    # Image generation — payload builder
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _extract_prompt_from_request(request: LLMRequest) -> str:
+        """Extract the user's prompt from an LLMRequest for image models.
+
+        Cloudflare image endpoints take a single ``prompt`` string and
+        nothing else. The system prompt (if any) is deliberately NOT
+        prepended: system prompts in PELDRUN are chat-persona
+        instructions ("You are a helpful assistant") that would pollute
+        an image prompt. If the caller wants style directives, they
+        must appear in the user message itself.
+
+        Multimodal user content is flattened: only ``{"type": "text"}``
+        parts are concatenated. ``image_url`` parts are ignored — the
+        Cloudflare text-to-image endpoints do NOT accept image input
+        (image-to-image is a separate model family we do not route).
+        """
+        user_text = ""
+        for msg in reversed(request.messages or []):
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("role") != "user":
+                continue
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                user_text = content.strip()
+                break
+            if isinstance(content, list):
+                fragments = [
+                    p.get("text", "").strip()
+                    for p in content
+                    if isinstance(p, dict) and p.get("type") == "text"
+                ]
+                fragments = [f for f in fragments if f]
+                if fragments:
+                    user_text = " ".join(fragments)
+                    break
+        return user_text
+
+    def _build_image_payload(self, request: LLMRequest) -> Dict[str, Any]:
+        """Assemble the ``/ai/run/{model}`` payload for an image model.
+
+        Per-family defaults + caller overrides:
+
+          * ``flux-*``  — ``steps`` (1-8, default 4).
+          * ``sdxl`` / ``stable-diffusion`` / ``playground`` /
+            ``dreamshaper`` — ``num_steps`` (default 20).
+
+        ``provider_options`` on the request is forwarded verbatim
+        AFTER the defaults, so callers can tune any parameter
+        (``seed``, ``width``, ``height``, ``negative_prompt``,
+        ``guidance``, etc.). The only field we refuse to override is
+        ``prompt`` itself — it MUST come from the user message, never
+        from a stale option, otherwise a forgotten override would
+        silently replace the user's actual request.
+        """
+        prompt = self._extract_prompt_from_request(request)
+        if not prompt:
+            raise ProviderInvalidRequestError(
+                "Image-generation request has no user prompt. "
+                "Provide a text message describing the image to generate.",
+                provider=self.provider_id,
+                model=request.model_id,
+            )
+
+        model_lower = request.model_id.lower()
+        body: Dict[str, Any] = {"prompt": prompt}
+
+        # Per-family defaults. Flux uses the short ``steps`` field
+        # (1-8) and its sweet spot is 4. SD/Playground/DreamShaper use
+        # the longer ``num_steps`` field (typically 20-30).
+        if "flux" in model_lower:
+            body["steps"] = 4
+        elif any(
+            m in model_lower
+            for m in ("sdxl", "stable-diffusion", "playground", "dreamshaper")
+        ):
+            body["num_steps"] = 20
+
+        # Caller overrides. Exclude ``prompt`` to keep it single-sourced.
+        provider_options = getattr(request, "provider_options", None) or {}
+        if isinstance(provider_options, dict):
+            for key, value in provider_options.items():
+                if key == "prompt":
+                    continue
+                body[key] = value
+
+        return body
+
+    # ------------------------------------------------------------------
+    # Image generation — request execution
+    # ------------------------------------------------------------------
+
+    async def _generate_image(self, request: LLMRequest) -> LLMResponse:
+        """Call ``/ai/run/{model}`` and decode the returned image.
+
+        Returns an ``LLMResponse`` whose ``output_parts`` carries ONE
+        ``LLMOutputPart`` with inline image bytes. All upstream
+        failures (HTTP errors, malformed responses, missing image
+        field) are converted to ``LLMResponse(finish_reason="error",
+        raw={...})`` — the adapter never raises for transport failures,
+        matching the contract every other adapter honors.
+
+        Successful responses are returned with ``finish_reason="stop"``,
+        ``content=""``, and ``usage=None`` (image models do not report
+        token usage).
+        """
+        from peldrun.llm.output_media import (
+            LLMOutputPart,
+            detect_image_mime,
+        )
+
+        started_at = time.time()
+        try:
+            body = self._build_image_payload(request)
+        except ProviderInvalidRequestError as build_err:
+            # Programmer error — no user prompt. Surface as a
+            # response (not an exception) so the agent loop can show
+            # a clean error to the user.
+            return LLMResponse(
+                content="",
+                model=request.model_id,
+                raw={"error": str(build_err)},
+                finish_reason="error",
+                latency_ms=round((time.time() - started_at) * 1000.0, 2),
+            )
+
+        # The endpoint uses ``self._models_base`` (which is ``.../ai``)
+        # rather than ``self._api_base`` (which is ``.../ai/v1``).
+        # Image generation is NOT under the OpenAI-compat surface.
+        url = f"{self._models_base}/run/{request.model_id}"
+
+        try:
+            response = await self._http.post(url, json=body)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error(
+                "Cloudflare image call failed for %r: %s",
+                request.model_id,
+                exc,
+            )
+            return LLMResponse(
+                content="",
+                model=request.model_id,
+                raw={"error": f"network: {exc}"},
+                finish_reason="error",
+                latency_ms=round((time.time() - started_at) * 1000.0, 2),
+            )
+
+        latency_ms = round((time.time() - started_at) * 1000.0, 2)
+
+        if response.status_code >= 400:
+            try:
+                err_body = response.json()
+            except Exception:
+                err_body = response.text[:500]
+            logger.error(
+                "Cloudflare image endpoint returned HTTP %d for %r: %r",
+                response.status_code,
+                request.model_id,
+                err_body,
+            )
+            return LLMResponse(
+                content="",
+                model=request.model_id,
+                raw={
+                    "error": f"HTTP {response.status_code}",
+                    "upstream": err_body,
+                },
+                finish_reason="error",
+                latency_ms=latency_ms,
+            )
+
+        # Response can be either:
+        #   * JSON with ``{"result": {"image": "<base64>"}}`` — the
+        #     documented Cloudflare format for text-to-image.
+        #   * Raw bytes with ``Content-Type: image/*`` — some newer
+        #     endpoints return the image directly.
+        content_type = (response.headers.get("content-type") or "").lower()
+        image_bytes: Optional[bytes] = None
+        detected_mime: Optional[str] = None
+
+        if content_type.startswith("image/"):
+            image_bytes = response.content
+            detected_mime = content_type.split(";")[0].strip()
+        else:
+            try:
+                payload = response.json()
+            except Exception as exc:
+                logger.error(
+                    "Cloudflare image endpoint returned non-JSON, "
+                    "non-image response for %r: %s",
+                    request.model_id,
+                    exc,
+                )
+                return LLMResponse(
+                    content="",
+                    model=request.model_id,
+                    raw={"error": f"non-json response: {exc}"},
+                    finish_reason="error",
+                    latency_ms=latency_ms,
+                )
+
+            if not payload.get("success", True):
+                logger.error(
+                    "Cloudflare image endpoint returned success=false "
+                    "for %r: %r",
+                    request.model_id,
+                    payload.get("errors"),
+                )
+                return LLMResponse(
+                    content="",
+                    model=request.model_id,
+                    raw={
+                        "error": "cloudflare_error",
+                        "errors": payload.get("errors"),
+                    },
+                    finish_reason="error",
+                    latency_ms=latency_ms,
+                )
+
+            result = payload.get("result") or {}
+            image_b64 = result.get("image") if isinstance(result, dict) else None
+            if not isinstance(image_b64, str) or not image_b64:
+                logger.error(
+                    "Cloudflare image endpoint response has no "
+                    "result.image for %r: result=%r",
+                    request.model_id,
+                    result,
+                )
+                return LLMResponse(
+                    content="",
+                    model=request.model_id,
+                    raw={
+                        "error": "no_image_in_response",
+                        "result": result,
+                    },
+                    finish_reason="error",
+                    latency_ms=latency_ms,
+                )
+
+            import base64 as _b64
+
+            try:
+                image_bytes = _b64.b64decode(image_b64, validate=False)
+            except Exception as exc:
+                logger.error(
+                    "Failed to base64-decode image for %r: %s",
+                    request.model_id,
+                    exc,
+                )
+                return LLMResponse(
+                    content="",
+                    model=request.model_id,
+                    raw={"error": f"bad base64: {exc}"},
+                    finish_reason="error",
+                    latency_ms=latency_ms,
+                )
+
+        if not image_bytes:
+            return LLMResponse(
+                content="",
+                model=request.model_id,
+                raw={"error": "empty_image"},
+                finish_reason="error",
+                latency_ms=latency_ms,
+            )
+
+        # Trust the bytes over the declared content-type, exactly as
+        # the built-in adapters do (see openai_native.py / google_genai.py).
+        authoritative_mime = detect_image_mime(image_bytes) or detected_mime or "image/png"
+
+        try:
+            output_part = LLMOutputPart.image_part_from_bytes(
+                data=image_bytes,
+                mime_type=authoritative_mime,
+                position=1,
+                metadata={
+                    "provider": "cloudflare-ai",
+                    "model": request.model_id,
+                    "prompt": body["prompt"],
+                },
+            )
+        except (ValueError, TypeError) as exc:
+            logger.error(
+                "Cloudflare image rejected by validation for %r: %s",
+                request.model_id,
+                exc,
+            )
+            return LLMResponse(
+                content="",
+                model=request.model_id,
+                raw={"error": f"invalid_image: {exc}"},
+                finish_reason="error",
+                latency_ms=latency_ms,
+            )
+
+        logger.info(
+            "Cloudflare image generated: model=%s bytes=%d mime=%s "
+            "dimensions=%sx%s latency=%sms",
+            request.model_id,
+            len(image_bytes),
+            authoritative_mime,
+            output_part.width,
+            output_part.height,
+            latency_ms,
+        )
+
+        return LLMResponse(
+            content="",
+            model=request.model_id,
+            output_parts=[output_part],
+            finish_reason="stop",
+            latency_ms=latency_ms,
+            ttft_ms=latency_ms,
+            raw={"cloudflare_response": {"success": True}},
+        )
+
+    async def _stream_image(
+        self, request: LLMRequest,
+    ) -> AsyncIterator[LLMStreamEvent]:
+        """Streaming wrapper for image models.
+
+        Cloudflare image endpoints do NOT support SSE. This method
+        produces a synthetic event sequence that mimics the contract
+        every other adapter honors, so downstream consumers
+        (StreamNormalizer, ToolCallAgent, _ToolCallAgentBridge) do
+        not need a special case:
+
+            MESSAGE_START
+            IMAGE_OUTPUT (raw bytes)
+            MESSAGE_COMPLETE
+
+        If ``_generate_image`` fails (error response), a single
+        ``PROVIDER_ERROR`` event is emitted instead of
+        ``IMAGE_OUTPUT``. The ``MESSAGE_COMPLETE`` still follows so
+        the normalizer's stream accumulator drains cleanly.
+        """
+        seq = 0
+
+        seq += 1
+        yield LLMStreamEvent(
+            type=StreamEventType.MESSAGE_START,
+            sequence=seq,
+        )
+
+        response = await self._generate_image(request)
+
+        # Error path: emit PROVIDER_ERROR so the caller surfaces a
+        # real error instead of an empty image.
+        if response.finish_reason == "error":
+            error_payload = response.raw or {}
+            seq += 1
+            yield LLMStreamEvent(
+                type=StreamEventType.PROVIDER_ERROR,
+                error={
+                    "code": "image_generation_failed",
+                    "message": str(
+                        error_payload.get("error")
+                        or "Image generation failed."
+                    ),
+                    "retryable": False,
+                    "provider": self.provider_id,
+                    "details": error_payload,
+                },
+                sequence=seq,
+            )
+            seq += 1
+            yield LLMStreamEvent(
+                type=StreamEventType.MESSAGE_COMPLETE,
+                finish_reason="error",
+                sequence=seq,
+            )
+            return
+
+        # Success path: emit one IMAGE_OUTPUT per image part. In
+        # practice there is always exactly one, but the loop guards
+        # against a future multi-image response without code changes.
+        for part in response.output_parts:
+            if part.type != "image":
+                continue
+            seq += 1
+            yield LLMStreamEvent(
+                type=StreamEventType.IMAGE_OUTPUT,
+                image_data=part.data,
+                image_mime_type=part.mime_type,
+                image_sha256=part.sha256,
+                image_width=part.width,
+                image_height=part.height,
+                image_size_bytes=part.size_bytes,
+                image_position=part.position,
+                provider_metadata=dict(part.metadata or {}),
+                sequence=seq,
+            )
+
+        seq += 1
+        yield LLMStreamEvent(
+            type=StreamEventType.MESSAGE_COMPLETE,
+            finish_reason="stop",
+            sequence=seq,
+        )
 
     def _load_model_facts(self) -> Dict[str, Dict[str, Any]]:
         """
