@@ -226,10 +226,10 @@ python scripts/generate_catalog_entry.py \
 
 # 5. Commit and tag
 git add -A
-git commit -m "chore(release): v1.0.6"
-git tag -a v1.0.6 -m "Release v1.0.6"
+git commit -m "chore(release): v1.0.7"
+git tag -a v1.0.7 -m "Release v1.0.7"
 git push origin main
-git push origin v1.0.6   # triggers release.yml
+git push origin v1.0.7   # triggers release.yml
 ```
 
 The workflow verifies that the tag matches `manifest.json["version"]` and refuses to publish on a mismatch.

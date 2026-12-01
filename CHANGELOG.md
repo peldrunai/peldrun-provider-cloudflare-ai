@@ -10,6 +10,12 @@ Each release section is prepended by `scripts/update_version.py`.
 Contributors MUST fill in the placeholder bullets before tagging a
 release — see CONTRIBUTING.md.
 
+## [1.0.7] - 2026-12-01
+
+### Added
+
+- **adapter**: enhance image extraction and add support for new models (6eaaa12)
+
 ## [1.0.6] - 2026-12-01
 
 ### Changed
