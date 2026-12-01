@@ -163,6 +163,22 @@
       "reasoning": false,
       "image_generation": true
     },
+    "@cf/black-forest-labs/flux-2-klein-9b": {
+      "max_context_length": null,
+      "max_output_tokens": null,
+      "vision": false,
+      "tools": false,
+      "reasoning": false,
+      "image_generation": true
+    },
+    "@cf/black-forest-labs/flux-2-klein-4b": {
+      "max_context_length": null,
+      "max_output_tokens": null,
+      "vision": false,
+      "tools": false,
+      "reasoning": false,
+      "image_generation": true
+    },
     "@cf/stabilityai/stable-diffusion-xl-base-1.0": {
       "max_context_length": null,
       "max_output_tokens": null,

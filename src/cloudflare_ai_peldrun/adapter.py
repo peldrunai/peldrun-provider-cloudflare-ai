@@ -47,7 +47,7 @@ import logging
 import re
 import time
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, List, Optional
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 import openai
@@ -270,9 +270,9 @@ class CloudflareAIAdapter:
             f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai"
         )
 
-        # IMPORTANT: The PELDRUN runtime enforcer uses `connection.base_url` 
-        # to build the network allowlist. If it's empty, it blocks ALL 
-        # network I/O. Since we compute the base URL dynamically from 
+        # IMPORTANT: The PELDRUN runtime enforcer uses `connection.base_url`
+        # to build the network allowlist. If it's empty, it blocks ALL
+        # network I/O. Since we compute the base URL dynamically from
         # account_id, we MUST inject it here so the enforcer allows the call.
         if not self._connection.base_url:
             self._connection.base_url = self._api_base
@@ -294,6 +294,12 @@ class CloudflareAIAdapter:
                 "Authorization": f"Bearer {api_key}",
                 "Accept": "application/json",
             },
+        )
+
+        # Clean httpx client without Authorization header for fetching external image URLs.
+        self._external_http = httpx.AsyncClient(
+            timeout=self._timeout,
+            headers={"Accept": "image/*,*/*;q=0.8"},
         )
 
         logger.debug(
@@ -714,6 +720,11 @@ class CloudflareAIAdapter:
         except Exception as exc:
             logger.debug("httpx client close raised: %s", exc)
 
+        try:
+            await self._external_http.aclose()
+        except Exception as exc:
+            logger.debug("external httpx client close raised: %s", exc)
+
     # ==================================================================
     # Internal helpers
     # ==================================================================
@@ -873,19 +884,256 @@ class CloudflareAIAdapter:
     # Image generation — request execution
     # ------------------------------------------------------------------
 
+    async def _extract_image_from_response(
+        self,
+        response: httpx.Response,
+        request: LLMRequest,
+    ) -> Tuple[Optional[bytes], Optional[str], Optional[str]]:
+        """Extract image bytes from ANY Cloudflare response shape.
+
+        Returns ``(image_bytes, detected_mime, error_message)``.
+
+        Handles every shape Cloudflare has been observed to return
+        across its image-model families:
+
+          1. **Raw image body** — ``Content-Type: image/*`` and the
+             body IS the image. (Some newer endpoints.)
+
+          2. **Data URI** — ``{"result": {"image": "data:image/png;
+             base64,iVBOR..."}}``. ``flux-2-klein-*`` and other
+             recent models use this. ``base64.b64decode`` on the
+             whole string WITHOUT stripping the prefix produces
+             garbage bytes (the ``:;`` and ``,`` are dropped but
+             ``dataimagepngbase64`` remains as bogus base64),
+             which fails magic-byte validation downstream.
+
+          3. **Plain base64** — ``{"result": {"image": "iVBOR..."}}``.
+             The classic format used by ``flux-1-schnell``.
+
+          4. **URL** — ``{"result": {"image": "https://..."}}``.
+             Fetched server-side and cached by the browser's CDN.
+
+          5. **Nested list/dict** — ``{"result": {"images": [...]}}``
+             or ``{"result": {"image": {"base64": "...", "url": "..."}}}``.
+
+        Fields probed in order: ``image``, ``image_url``, ``images``,
+        ``data``, ``output``. This order reflects observed behavior
+        — ``image`` is by far the most common, and the rest are
+        escape hatches for future format drift.
+
+        Any failure is logged at INFO/WARNING with enough context to
+        diagnose without a live reproducer (keys, types, 100-char
+        preview of the offending field).
+        """
+        content_type = (response.headers.get("content-type") or "").lower()
+
+        # ---------- Case 1: raw image body ----------
+        if content_type.startswith("image/"):
+            return response.content, content_type.split(";")[0].strip(), None
+
+        # ---------- JSON path ----------
+        try:
+            payload = response.json()
+        except Exception as exc:
+            return None, None, (
+                f"the provider returned a non-JSON, non-image response "
+                f"({type(exc).__name__}: {exc})."
+            )
+
+        if not isinstance(payload, dict):
+            return None, None, (
+                f"the provider returned an unexpected payload type: "
+                f"{type(payload).__name__}."
+            )
+
+        if not payload.get("success", True):
+            _msg = ""
+            for _entry in payload.get("errors") or []:
+                if isinstance(_entry, dict):
+                    _msg = str(_entry.get("message") or "")
+                    if _msg:
+                        break
+            return None, None, (
+                f"the provider returned success=false: "
+                f"{_msg or 'no error message given'}."
+            )
+
+        result = payload.get("result")
+        if not isinstance(result, dict):
+            logger.warning(
+                "CF_IMG_DEBUG: result is %s, not dict. payload_keys=%s preview=%r",
+                type(result).__name__,
+                list(payload.keys()),
+                str(result)[:160],
+            )
+            return None, None, (
+                "the provider's response did not contain a result object."
+            )
+
+        # Log at WARNING level so diagnostics remain visible even when INFO is filtered.
+        logger.warning(
+            "CF_IMG_DEBUG: content_type=%s result_keys=%s",
+            content_type,
+            list(result.keys()),
+        )
+
+        # ---------- Locate the image payload ----------
+        image_data: Any = None
+        source_field: str = ""
+        for field in ("image", "image_url", "images", "data", "output"):
+            if field in result:
+                image_data = result[field]
+                source_field = field
+                break
+
+        if image_data is None:
+            return None, None, (
+                "the provider's response did not include an image field "
+                f"(available keys: {list(result.keys())})."
+            )
+
+        # Log a preview so the exact format is visible in the console.
+        if isinstance(image_data, (bytes, bytearray)):
+            logger.info(
+                "CF image: field=%s type=bytes len=%d head=%r",
+                source_field,
+                len(image_data),
+                bytes(image_data[:16]),
+            )
+        elif isinstance(image_data, str):
+            logger.info(
+                "CF image: field=%s type=str len=%d preview=%r",
+                source_field,
+                len(image_data),
+                image_data[:80],
+            )
+        else:
+            logger.info(
+                "CF image: field=%s type=%s",
+                source_field,
+                type(image_data).__name__,
+            )
+
+        # ---------- Case 5a: list → take first ----------
+        if isinstance(image_data, list):
+            if not image_data:
+                return None, None, (
+                    "the provider returned an empty image list."
+                )
+            image_data = image_data[0]
+
+        # ---------- Case 5b: dict → probe common keys ----------
+        if isinstance(image_data, dict):
+            for field in ("base64", "b64_json", "data", "url", "image"):
+                if field in image_data:
+                    image_data = image_data[field]
+                    break
+            else:
+                return None, None, (
+                    "the provider's image object did not contain a "
+                    "recognized key (expected base64, b64_json, data, "
+                    "url, or image)."
+                )
+
+        # ---------- String cases ----------
+        if isinstance(image_data, str):
+            text = image_data.strip()
+            if not text:
+                return None, None, (
+                    "the provider's image field was empty."
+                )
+
+            # Case 2: data URI (flux-2-klein-* observed)
+            if text.startswith("data:"):
+                # Format: "data:image/png;base64,iVBOR..."
+                header, _, b64_payload = text.partition(",")
+                clean_b64 = "".join(b64_payload.split())
+                mime_hint: Optional[str] = None
+                if "image/" in header:
+                    # Extract "image/png" from "data:image/png;base64"
+                    _seg = header.split("image/", 1)[1].split(";", 1)[0].strip()
+                    mime_hint = f"image/{_seg}" if _seg else None
+                import base64 as _b64
+                try:
+                    decoded = _b64.b64decode(clean_b64, validate=True)
+                    logger.info(
+                        "CF image data-URI decoded: mime_hint=%s bytes=%d head_hex=%s",
+                        mime_hint,
+                        len(decoded),
+                        decoded[:16].hex(),
+                    )
+                    return decoded, mime_hint, None
+                except Exception as exc:
+                    return None, None, (
+                        f"the provider returned a data URI whose base64 "
+                        f"payload could not be decoded ({type(exc).__name__})."
+                    )
+
+            # Case 4: URL
+            if text.startswith(("http://", "https://")):
+                try:
+                    img_resp = await self._external_http.get(
+                        text, follow_redirects=True
+                    )
+                    if img_resp.status_code >= 400:
+                        return None, None, (
+                            f"the provider's image URL returned HTTP "
+                            f"{img_resp.status_code}."
+                        )
+                    _resp_ct = (
+                        img_resp.headers.get("content-type") or ""
+                    ).lower()
+                    _mime_hint = (
+                        _resp_ct.split(";")[0].strip() if _resp_ct else None
+                    )
+                    return img_resp.content, _mime_hint, None
+                except Exception as exc:
+                    return None, None, (
+                        f"could not fetch the provider's image URL "
+                        f"({type(exc).__name__}: {exc})."
+                    )
+
+            # Case 3: plain base64
+            import base64 as _b64
+            try:
+                return _b64.b64decode(text, validate=True), None, None
+            except Exception as exc:
+                return None, None, (
+                    f"the provider's image field is neither a valid "
+                    f"data URI, URL, nor base64 payload "
+                    f"({type(exc).__name__})."
+                )
+
+        return None, None, (
+            f"the provider's image field had an unsupported type: "
+            f"{type(image_data).__name__}."
+        )
+
     async def _generate_image(self, request: LLMRequest) -> LLMResponse:
         """Call ``/ai/run/{model}`` and decode the returned image.
 
-        Returns an ``LLMResponse`` whose ``output_parts`` carries ONE
-        ``LLMOutputPart`` with inline image bytes. All upstream
-        failures (HTTP errors, malformed responses, missing image
-        field) are converted to ``LLMResponse(finish_reason="error",
-        raw={...})`` — the adapter never raises for transport failures,
-        matching the contract every other adapter honors.
+        Accepts BOTH payload encodings that Cloudflare exposes:
 
-        Successful responses are returned with ``finish_reason="stop"``,
-        ``content=""``, and ``usage=None`` (image models do not report
-        token usage).
+          * ``application/json`` — ``flux-1-schnell``, ``stable-diffusion``,
+            ``dreamshaper``, etc.
+          * ``multipart/form-data`` — newer models such as
+            ``flux-2-klein-*``. Cloudflare returns HTTP 400 with the
+            message ``"required properties at '/' are 'multipart'"``
+            when JSON is sent to these.
+
+        Strategy: try JSON first (works for the majority of models),
+        then retry as multipart ONLY when the 400 response explicitly
+        mentions ``multipart``. This is cheap (one extra API call in
+        the rare case) and avoids model-ID hardcoding.
+
+        Response parsing is delegated to ``_extract_image_from_response``
+        which handles every observed Cloudflare response shape (raw
+        bytes, data URI, plain base64, URL, nested objects/lists).
+
+        On any failure, ``content`` carries a human-readable error
+        message (never empty). This bypasses ``chat_dispatch.py``'s
+        ``_EMPTY_RESULT_TEXT`` fallback so the user sees the actual
+        reason instead of "no content was returned by the model."
         """
         from peldrun.llm.output_media import (
             LLMOutputPart,
@@ -896,22 +1144,17 @@ class CloudflareAIAdapter:
         try:
             body = self._build_image_payload(request)
         except ProviderInvalidRequestError as build_err:
-            # Programmer error — no user prompt. Surface as a
-            # response (not an exception) so the agent loop can show
-            # a clean error to the user.
             return LLMResponse(
-                content="",
+                content=f"Image generation setup failed: {build_err}",
                 model=request.model_id,
                 raw={"error": str(build_err)},
                 finish_reason="error",
                 latency_ms=round((time.time() - started_at) * 1000.0, 2),
             )
 
-        # The endpoint uses ``self._models_base`` (which is ``.../ai``)
-        # rather than ``self._api_base`` (which is ``.../ai/v1``).
-        # Image generation is NOT under the OpenAI-compat surface.
         url = f"{self._models_base}/run/{request.model_id}"
 
+        # ---------- Attempt 1: JSON payload ----------
         try:
             response = await self._http.post(url, json=body)
         except asyncio.CancelledError:
@@ -923,20 +1166,87 @@ class CloudflareAIAdapter:
                 exc,
             )
             return LLMResponse(
-                content="",
+                content=f"Image generation failed: network error ({exc}).",
                 model=request.model_id,
                 raw={"error": f"network: {exc}"},
                 finish_reason="error",
                 latency_ms=round((time.time() - started_at) * 1000.0, 2),
             )
 
+        # ---------- Attempt 2 (conditional): multipart retry ----------
+        if response.status_code == 400:
+            _needs_multipart = False
+            try:
+                _err_payload = response.json()
+                _errors = _err_payload.get("errors") or []
+                for _entry in _errors:
+                    if not isinstance(_entry, dict):
+                        continue
+                    _msg = str(_entry.get("message") or "").lower()
+                    if "multipart" in _msg:
+                        _needs_multipart = True
+                        break
+            except Exception:
+                _needs_multipart = False
+
+            if _needs_multipart:
+                logger.info(
+                    "Cloudflare model %r requires multipart/form-data; "
+                    "retrying with encoded form fields.",
+                    request.model_id,
+                )
+                _form_fields: Dict[str, Any] = {}
+                for _k, _v in body.items():
+                    if _v is None:
+                        continue
+                    if isinstance(_v, (dict, list)):
+                        _form_fields[_k] = (None, json.dumps(_v))
+                    else:
+                        _form_fields[_k] = (None, str(_v))
+                try:
+                    response = await self._http.post(url, files=_form_fields)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.error(
+                        "Cloudflare image multipart retry failed for "
+                        "%r: %s",
+                        request.model_id,
+                        exc,
+                    )
+                    return LLMResponse(
+                        content=(
+                            f"Image generation failed: network error "
+                            f"({exc})."
+                        ),
+                        model=request.model_id,
+                        raw={"error": f"network: {exc}"},
+                        finish_reason="error",
+                        latency_ms=round(
+                            (time.time() - started_at) * 1000.0, 2
+                        ),
+                    )
+
         latency_ms = round((time.time() - started_at) * 1000.0, 2)
 
+        # ---------- HTTP error ----------
         if response.status_code >= 400:
             try:
                 err_body = response.json()
             except Exception:
                 err_body = response.text[:500]
+
+            _short_err = ""
+            try:
+                if isinstance(err_body, dict):
+                    _errs = err_body.get("errors") or []
+                    if _errs and isinstance(_errs[0], dict):
+                        _short_err = str(_errs[0].get("message") or "")
+                if not _short_err and isinstance(err_body, str):
+                    _short_err = err_body[:300]
+            except Exception:
+                pass
+
             logger.error(
                 "Cloudflare image endpoint returned HTTP %d for %r: %r",
                 response.status_code,
@@ -944,7 +1254,11 @@ class CloudflareAIAdapter:
                 err_body,
             )
             return LLMResponse(
-                content="",
+                content=(
+                    f"Image generation failed (HTTP "
+                    f"{response.status_code})"
+                    + (f": {_short_err}" if _short_err else ".")
+                ),
                 model=request.model_id,
                 raw={
                     "error": f"HTTP {response.status_code}",
@@ -954,104 +1268,98 @@ class CloudflareAIAdapter:
                 latency_ms=latency_ms,
             )
 
-        # Response can be either:
-        #   * JSON with ``{"result": {"image": "<base64>"}}`` — the
-        #     documented Cloudflare format for text-to-image.
-        #   * Raw bytes with ``Content-Type: image/*`` — some newer
-        #     endpoints return the image directly.
-        content_type = (response.headers.get("content-type") or "").lower()
-        image_bytes: Optional[bytes] = None
-        detected_mime: Optional[str] = None
+        # ---------- Extract image bytes (any shape) ----------
+        image_bytes, mime_hint, extract_err = await self._extract_image_from_response(
+            response, request
+        )
 
-        if content_type.startswith("image/"):
-            image_bytes = response.content
-            detected_mime = content_type.split(";")[0].strip()
-        else:
-            try:
-                payload = response.json()
-            except Exception as exc:
-                logger.error(
-                    "Cloudflare image endpoint returned non-JSON, "
-                    "non-image response for %r: %s",
-                    request.model_id,
-                    exc,
-                )
-                return LLMResponse(
-                    content="",
-                    model=request.model_id,
-                    raw={"error": f"non-json response: {exc}"},
-                    finish_reason="error",
-                    latency_ms=latency_ms,
-                )
-
-            if not payload.get("success", True):
-                logger.error(
-                    "Cloudflare image endpoint returned success=false "
-                    "for %r: %r",
-                    request.model_id,
-                    payload.get("errors"),
-                )
-                return LLMResponse(
-                    content="",
-                    model=request.model_id,
-                    raw={
-                        "error": "cloudflare_error",
-                        "errors": payload.get("errors"),
-                    },
-                    finish_reason="error",
-                    latency_ms=latency_ms,
-                )
-
-            result = payload.get("result") or {}
-            image_b64 = result.get("image") if isinstance(result, dict) else None
-            if not isinstance(image_b64, str) or not image_b64:
-                logger.error(
-                    "Cloudflare image endpoint response has no "
-                    "result.image for %r: result=%r",
-                    request.model_id,
-                    result,
-                )
-                return LLMResponse(
-                    content="",
-                    model=request.model_id,
-                    raw={
-                        "error": "no_image_in_response",
-                        "result": result,
-                    },
-                    finish_reason="error",
-                    latency_ms=latency_ms,
-                )
-
-            import base64 as _b64
-
-            try:
-                image_bytes = _b64.b64decode(image_b64, validate=False)
-            except Exception as exc:
-                logger.error(
-                    "Failed to base64-decode image for %r: %s",
-                    request.model_id,
-                    exc,
-                )
-                return LLMResponse(
-                    content="",
-                    model=request.model_id,
-                    raw={"error": f"bad base64: {exc}"},
-                    finish_reason="error",
-                    latency_ms=latency_ms,
-                )
+        if image_bytes is None:
+            logger.error(
+                "Cloudflare image extraction failed for %r: %s",
+                request.model_id,
+                extract_err or "unknown reason",
+            )
+            return LLMResponse(
+                content=(
+                    f"Image generation failed: "
+                    f"{extract_err or 'the provider response could not be parsed.'}"
+                ),
+                model=request.model_id,
+                raw={"error": extract_err or "extract_failed"},
+                finish_reason="error",
+                latency_ms=latency_ms,
+            )
 
         if not image_bytes:
             return LLMResponse(
-                content="",
+                content="Image generation failed: the provider returned an empty image.",
                 model=request.model_id,
                 raw={"error": "empty_image"},
                 finish_reason="error",
                 latency_ms=latency_ms,
             )
 
-        # Trust the bytes over the declared content-type, exactly as
-        # the built-in adapters do (see openai_native.py / google_genai.py).
-        authoritative_mime = detect_image_mime(image_bytes) or detected_mime or "image/png"
+        # Always log the first decoded bytes at WARNING level so the real
+        # format is visible even when INFO logging is filtered.
+        logger.warning(
+            "CF_IMG_DEBUG: decoded bytes=%d head_hex=%s head_ascii=%r",
+            len(image_bytes),
+            bytes(image_bytes[:16]).hex(),
+            bytes(image_bytes[:32]),
+        )
+
+        # Unwrap nested encodings (data URI inside base64, double base64)
+        # until the payload starts with a recognised image signature.
+        import base64 as _b64_unwrap
+
+        for _attempt in range(3):
+            if detect_image_mime(image_bytes):
+                break
+            try:
+                _as_text = bytes(image_bytes).strip().decode("ascii")
+            except UnicodeDecodeError:
+                break
+            if _as_text.startswith("data:"):
+                _as_text = _as_text.partition(",")[2]
+            try:
+                image_bytes = _b64_unwrap.b64decode(
+                    "".join(_as_text.split()), validate=True
+                )
+            except Exception:
+                break
+            mime_hint = None
+            logger.warning(
+                "CF_IMG_DEBUG: unwrapped nested encoding (attempt %d) "
+                "bytes=%d head_hex=%s",
+                _attempt + 1,
+                len(image_bytes),
+                bytes(image_bytes[:16]).hex(),
+            )
+
+        # Fail fast with a diagnosable error instead of a silent
+        # persistence failure downstream.
+        if not detect_image_mime(image_bytes):
+            _head_hex = bytes(image_bytes[:16]).hex()
+            logger.error(
+                "Cloudflare image has unrecognised signature for %r: head_hex=%s",
+                request.model_id,
+                _head_hex,
+            )
+            return LLMResponse(
+                content=(
+                    "Image generation failed: the provider returned data "
+                    f"with an unrecognised image signature (head_hex={_head_hex})."
+                ),
+                model=request.model_id,
+                raw={"error": "unrecognised_signature", "head_hex": _head_hex},
+                finish_reason="error",
+                latency_ms=latency_ms,
+            )
+
+        # Trust the actual magic bytes over the declared content-type.
+        authoritative_mime = (
+            detect_image_mime(image_bytes) or mime_hint or "image/png"
+        )
 
         try:
             output_part = LLMOutputPart.image_part_from_bytes(
@@ -1071,7 +1379,10 @@ class CloudflareAIAdapter:
                 exc,
             )
             return LLMResponse(
-                content="",
+                content=(
+                    f"Image generation failed: the returned image was "
+                    f"rejected during validation ({exc})."
+                ),
                 model=request.model_id,
                 raw={"error": f"invalid_image: {exc}"},
                 finish_reason="error",
@@ -1108,16 +1419,30 @@ class CloudflareAIAdapter:
         produces a synthetic event sequence that mimics the contract
         every other adapter honors, so downstream consumers
         (StreamNormalizer, ToolCallAgent, _ToolCallAgentBridge) do
-        not need a special case:
+        not need a special case.
 
-            MESSAGE_START
-            IMAGE_OUTPUT (raw bytes)
-            MESSAGE_COMPLETE
+        Error handling
+        --------------
+        When ``_generate_image`` fails, we emit the error text as a
+        ``CONTENT_DELTA`` and then a normal ``MESSAGE_COMPLETE``
+        with ``finish_reason="error"``. This has two benefits:
 
-        If ``_generate_image`` fails (error response), a single
-        ``PROVIDER_ERROR`` event is emitted instead of
-        ``IMAGE_OUTPUT``. The ``MESSAGE_COMPLETE`` still follows so
-        the normalizer's stream accumulator drains cleanly.
+          1. The response's ``content`` field ends up carrying the
+             actual error message (instead of empty string), so
+             ``chat_dispatch.py`` does NOT fall back to its generic
+             "no content was returned" placeholder. The user sees
+             *why* generation failed.
+
+          2. We do NOT emit ``PROVIDER_ERROR``. That event causes
+             StreamNormalizer to raise a RuntimeError, which
+             ``invoke_chat_llm`` interprets as a transient streaming
+             failure and retries with a non-streaming call — making
+             the exact same failing Cloudflare request a second time
+             (double neuron consumption, double log lines, no
+             benefit). Emitting a normal completion avoids that.
+
+        Success path is unchanged: one ``IMAGE_OUTPUT`` event per
+        image part, followed by a normal ``MESSAGE_COMPLETE``.
         """
         seq = 0
 
@@ -1129,23 +1454,16 @@ class CloudflareAIAdapter:
 
         response = await self._generate_image(request)
 
-        # Error path: emit PROVIDER_ERROR so the caller surfaces a
-        # real error instead of an empty image.
+        # -------- Error path --------
         if response.finish_reason == "error":
-            error_payload = response.raw or {}
+            error_text = (
+                response.content
+                or "Image generation failed with no additional details."
+            )
             seq += 1
             yield LLMStreamEvent(
-                type=StreamEventType.PROVIDER_ERROR,
-                error={
-                    "code": "image_generation_failed",
-                    "message": str(
-                        error_payload.get("error")
-                        or "Image generation failed."
-                    ),
-                    "retryable": False,
-                    "provider": self.provider_id,
-                    "details": error_payload,
-                },
+                type=StreamEventType.CONTENT_DELTA,
+                content_delta=error_text,
                 sequence=seq,
             )
             seq += 1
@@ -1156,14 +1474,12 @@ class CloudflareAIAdapter:
             )
             return
 
-        # Success path: emit one IMAGE_OUTPUT per image part. In
-        # practice there is always exactly one, but the loop guards
-        # against a future multi-image response without code changes.
+        # -------- Success path --------
         for part in response.output_parts:
             if part.type != "image":
                 continue
             seq += 1
-            yield LLMStreamEvent(
+            image_event = LLMStreamEvent(
                 type=StreamEventType.IMAGE_OUTPUT,
                 image_data=part.data,
                 image_mime_type=part.mime_type,
@@ -1175,6 +1491,19 @@ class CloudflareAIAdapter:
                 provider_metadata=dict(part.metadata or {}),
                 sequence=seq,
             )
+            # Diagnostic: compare the payload before and after the
+            # pydantic model construction to locate any mutation.
+            logger.warning(
+                "CF_IMG_DEBUG[stream]: part_type=%s part_len=%s part_head=%s "
+                "| event_type=%s event_len=%s event_head=%s",
+                type(part.data).__name__,
+                len(part.data),
+                bytes(part.data[:8]).hex(),
+                type(image_event.image_data).__name__,
+                len(image_event.image_data or b""),
+                bytes((image_event.image_data or b"")[:8]).hex(),
+            )
+            yield image_event
 
         seq += 1
         yield LLMStreamEvent(
